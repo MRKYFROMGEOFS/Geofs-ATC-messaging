@@ -1,12 +1,14 @@
-
 // ==UserScript==
-// @name         GeoFS ATC Network
+// @name         GeoFS ATC Network - Userscripts Edition
 // @namespace    geofs.atc.network
-// @version      1.3.0
-// @description  Combined GeoFS ATC controller, pilot radio and live aircraft search.
+// @version      2.0.1
+// @description  GeoFS ATC Network with Cloudflare radio for Safari Userscripts.
 // @match        https://www.geo-fs.com/*
 // @match        https://geo-fs.com/*
+// @run-at       document-end
+// @inject-into  page
 // @grant        none
+// @noframes
 // ==/UserScript==
 
 (function () {
@@ -14,6 +16,7 @@
 
     const APP_ID = 'geofs-atc-network';
     const STORAGE_KEY = 'geofs_atc_network_settings_v1';
+    const RADIO_SERVER = 'wss://black-bird-fdc5.marcus-s-makoso.workers.dev';
 
     const FACILITIES = [
         'DENVER TOWER',
@@ -34,7 +37,12 @@
     let lastController = '';
     let lastMessage = '';
     let aircraftRefreshTimer = null;
-    let chatHookInstalled = false;
+    let radioSocket = null;
+    let radioReconnectTimer = null;
+    let reconnectDelay = 1500;
+    let manuallyDisconnected = false;
+    let lastClearanceId = '';
+    let radioConnected = false;
 
     function loadSettings() {
         const defaults = {
@@ -68,27 +76,16 @@
             : settings.facility;
     }
 
-    function decodeMessage(value) {
-        try {
-            return decodeURIComponent(value);
-        } catch (e) {
-            return value;
-        }
-    }
-
     function waitForGeoFS() {
         if (
             !window.geofs ||
             !window.multiplayer ||
-            !window.ui ||
-            !ui.chat ||
-            typeof ui.chat.publish !== 'function'
+            !window.document
         ) {
             setTimeout(waitForGeoFS, 1000);
             return;
         }
 
-        installChatHook();
         installKeyboardControls();
         showInterface();
     }
@@ -386,7 +383,7 @@
     }
 
     function installKeyboardControls() {
-        document.addEventListener('keydown', event => {
+        window.addEventListener('keydown', event => {
             if (isTypingTarget(event.target)) {
                 event.stopImmediatePropagation();
                 return;
@@ -423,7 +420,7 @@
 
             function capture(event) {
                 if (event.key === 'Escape') {
-                    document.removeEventListener('keydown', capture, true);
+                    window.removeEventListener('keydown', capture, true);
                     status('Shortcut change cancelled.');
                     return;
                 }
@@ -470,128 +467,332 @@
         hint.style.marginTop = '6px';
 
         panel.appendChild(hint);
+    }    // ------------------------------------------
+    // CLOUDFLARE WEBSOCKET RADIO TRANSPORT
+    // ------------------------------------------
+
+    function facilityRoomId() {
+        return String(getFacility())
+            .replace(/[^A-Za-z0-9_-]/g, '')
+            .slice(0, 16)
+            .toUpperCase() || 'MAIN';
     }
 
-    // ------------------------------------------
-    // NETWORK MESSAGE TRANSPORT
-    // ------------------------------------------
+    function disconnectRadio(manual = true) {
+        manuallyDisconnected = manual;
 
-    function sendNetworkMessage(message) {
-        if (typeof multiplayer.setChatMessage !== 'function') {
-            status('GeoFS chat transport unavailable.');
+        if (radioReconnectTimer) {
+            clearTimeout(radioReconnectTimer);
+            radioReconnectTimer = null;
+        }
+
+        if (radioSocket) {
+            const old = radioSocket;
+            radioSocket = null;
+
+            try {
+                old.close(1000, 'client disconnect');
+            } catch (e) {}
+        }
+
+        radioConnected = false;
+    }
+
+    function connectRadio() {
+        disconnectRadio(false);
+
+        const callsign = getCallsign();
+
+        if (!callsign || callsign === 'UNKNOWN') {
+            status('Waiting for your GeoFS callsign...');
+            return;
+        }
+
+        const facility = facilityRoomId();
+        const role = settings.role === 'ATC'
+            ? 'controller'
+            : 'pilot';
+
+        const url = RADIO_SERVER +
+            '/room/' + encodeURIComponent(facility) + '/ws';
+
+        status('Connecting to ' + facility + ' radio...');
+
+        let socket;
+
+        try {
+            socket = new WebSocket(url);
+        } catch (error) {
+            status('Could not open radio connection.');
+            scheduleReconnect();
+            return;
+        }
+
+        radioSocket = socket;
+
+        socket.onopen = () => {
+            if (radioSocket !== socket) return;
+
+            socket.send(JSON.stringify({
+                type: 'join',
+                callsign: callsign,
+                role: role
+            }));
+        };
+
+        socket.onmessage = event => {
+            if (radioSocket !== socket) return;
+
+            let message;
+
+            try {
+                message = JSON.parse(event.data);
+            } catch (error) {
+                return;
+            }
+
+            handleRadioMessage(message);
+        };
+
+        socket.onerror = () => {
+            if (radioSocket === socket) {
+                status('Radio connection error.');
+            }
+        };
+
+        socket.onclose = event => {
+            if (radioSocket !== socket) return;
+
+            radioSocket = null;
+            radioConnected = false;
+
+            if (event.code === 4003 || event.code === 4008) {
+                manuallyDisconnected = true;
+
+                status(
+                    event.code === 4003
+                        ? 'Disconnected by ATC.'
+                        : 'Callsign is banned from this facility.'
+                );
+
+                return;
+            }
+
+            if (event.code === 4001) {
+                manuallyDisconnected = true;
+                status('This callsign connected in another session.');
+                return;
+            }
+
+            status('Radio disconnected. Reconnecting...');
+
+            if (!manuallyDisconnected) {
+                scheduleReconnect();
+            }
+        };
+    }
+
+    function scheduleReconnect() {
+        if (manuallyDisconnected || radioReconnectTimer) return;
+
+        const delay = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 1.7, 20000);
+
+        radioReconnectTimer = setTimeout(() => {
+            radioReconnectTimer = null;
+            connectRadio();
+        }, delay);
+    }
+
+    function sendRadioFrame(frame) {
+        if (
+            !radioSocket ||
+            radioSocket.readyState !== WebSocket.OPEN ||
+            !radioConnected
+        ) {
+            status('Radio is not connected yet.');
             return false;
         }
 
-        multiplayer.setChatMessage(message);
+        radioSocket.send(JSON.stringify(frame));
         return true;
     }
 
-    function installChatHook() {
-        if (chatHookInstalled) return;
+    function handleRadioMessage(message) {
+        switch (message.type) {
+            case 'welcome':
+                radioConnected = true;
+                reconnectDelay = 1500;
 
-        const originalPublish = ui.chat.publish;
-
-        ui.chat.publish = function (data) {
-            if (data && typeof data.msg === 'string') {
-                const decoded = decodeMessage(data.msg);
-
-                const radio = decoded.match(
-                    /^\[ATC PILOT RADIO TO ([^\]]+)\]\s*([\s\S]*)$/i
+                status(
+                    'CONNECTED · ' +
+                    message.facility +
+                    ' · ' +
+                    message.role.toUpperCase()
                 );
 
-                if (radio) {
-                    handlePilotRadio(data, radio);
-                    return;
-                }
-
-                const acknowledgement = decoded.match(
-                    /^\[ATC ACK TO ([^\]]+)\]\s*([\s\S]*)$/i
+                log(
+                    'Connected to ' +
+                    message.facility +
+                    ' as ' +
+                    message.callsign
                 );
 
-                if (acknowledgement) {
-                    handleAcknowledgement(data, acknowledgement);
-                    return;
+                if (message.peers) {
+                    message.peers.forEach(peer => {
+                        log(
+                            peer.callsign +
+                            ' online (' +
+                            peer.role +
+                            ')'
+                        );
+                    });
                 }
+                break;
 
-                const clearance = decoded.match(
-                    /^\[([^\]]+) TO ([^\]]+)\]\s*([\s\S]*)$/i
+            case 'join':
+                log(
+                    message.callsign +
+                    ' joined (' +
+                    message.role +
+                    ')'
                 );
+                break;
 
-                if (clearance) {
-                    handleClearance(data, clearance);
-                    return;
-                }
-            }
+            case 'leave':
+                log(message.callsign + ' disconnected');
+                break;
 
-            return originalPublish.apply(this, arguments);
-        };
+            case 'clearance':
+                handleIncomingClearance(message);
+                break;
 
-        chatHookInstalled = true;
+            case 'radio':
+                handleIncomingRadio(message);
+                break;
+
+            case 'ack':
+                handleIncomingAcknowledgement(message);
+                break;
+
+            case 'broadcast':
+                log(
+                    'FACILITY BROADCAST — ' +
+                    message.from +
+                    ': ' +
+                    message.text
+                );
+                break;
+
+            case 'sent':
+                log(
+                    message.kind.toUpperCase() +
+                    ' delivered to ' +
+                    (message.to || 'facility') +
+                    ' · ' +
+                    message.id
+                );
+                break;
+
+            case 'error':
+                status('RADIO ERROR: ' + message.code);
+
+                log(
+                    'SERVER ERROR ' +
+                    message.code +
+                    ': ' +
+                    message.message
+                );
+                break;
+
+            case 'kicked':
+                status(
+                    'Kicked by ' +
+                    message.by +
+                    ': ' +
+                    message.reason
+                );
+                break;
+        }
     }
 
-    function handleClearance(data, match) {
+    function handleIncomingClearance(message) {
         if (settings.role !== 'PILOT') return;
 
-        const facility = match[1].trim();
-        const target = match[2].trim();
-        const message = match[3].trim();
+        if (
+            String(message.to || '').toUpperCase() !==
+            getCallsign().toUpperCase()
+        ) return;
 
-        if (target.toUpperCase() !== getCallsign().toUpperCase()) return;
+        lastController = String(message.from || 'UNKNOWN ATC');
+        lastMessage = String(message.text || '');
+        lastClearanceId = String(message.id || '');
 
-        lastController = String(data.cs || 'UNKNOWN ATC');
-        lastMessage = message;
+        const facility = getFacility();
 
         const display = document.getElementById('gan-last-message');
 
         if (display) {
-            display.textContent = facility + '\n' + message;
+            display.textContent = facility + '\n' + lastMessage;
         }
 
-        status('NEW INSTRUCTION FROM ' + facility);
-        log('FROM ' + facility + ': ' + message);
+        status('NEW INSTRUCTION FROM ' + lastController);
+
+        log(
+            'CLEARANCE FROM ' +
+            lastController +
+            ': ' +
+            lastMessage
+        );
 
         if (geofs.ATC?.ui?.message) {
             geofs.ATC.ui.message({
-                text: message,
+                text: lastMessage,
                 facility: { full: facility },
                 priority: 1
             });
         } else if (geofs.ATC?.ui?.showSubtitle) {
             geofs.ATC.ui.showSubtitle({
-                text: message,
+                text: lastMessage,
                 facility: { full: facility },
                 priority: 1
             });
         }
     }
 
-    function handleAcknowledgement(data, match) {
+    function handleIncomingAcknowledgement(message) {
         if (settings.role !== 'ATC') return;
 
-        if (
-            match[1].trim().toUpperCase() !==
-            getCallsign().toUpperCase()
-        ) return;
+        log(
+            'ACK FROM ' +
+            message.from +
+            ': ' +
+            (message.text || 'Acknowledged')
+        );
 
-        const pilot = String(data.cs || 'UNKNOWN PILOT');
-
-        log('ACK FROM ' + pilot + ': ' + match[2]);
-        status(pilot + ' — ACKNOWLEDGED');
+        status(message.from + ' — ACKNOWLEDGED');
     }
 
-    function handlePilotRadio(data, match) {
-        if (settings.role !== 'ATC') return;
+    function handleIncomingRadio(message) {
+        if (settings.role === 'ATC') {
+            log(
+                message.from + ': ' + message.text,
+                'gan-radio-log'
+            );
 
-        if (
-            match[1].trim().toUpperCase() !==
-            getCallsign().toUpperCase()
-        ) return;
+            status('RADIO MESSAGE FROM ' + message.from);
+        } else {
+            lastController = String(message.from || lastController);
 
-        const pilot = String(data.cs || 'UNKNOWN PILOT');
-        const message = match[2].trim();
+            log(
+                'FROM ' +
+                message.from +
+                ': ' +
+                message.text
+            );
 
-        log(pilot + ': ' + message, 'gan-radio-log');
-        status('RADIO MESSAGE FROM ' + pilot);
+            status('RADIO FROM ' + message.from);
+        }
     }
 
     // ------------------------------------------
@@ -599,18 +800,22 @@
     // ------------------------------------------
 
     function sendAcknowledgement() {
-        if (!lastController || !lastMessage) {
-            status('No instruction to acknowledge.');
+        if (!lastController || !lastClearanceId) {
+            status('No clearance to acknowledge.');
             return;
         }
 
-        const response =
-            '[ATC ACK TO ' + lastController + '] ' +
-            getCallsign() + ' ACKNOWLEDGES: ' + lastMessage;
+        const frame = {
+            type: 'ack',
+            to: lastController,
+            ack_id: lastClearanceId,
+            text: 'Wilco.'
+        };
 
-        if (sendNetworkMessage(response)) {
+        if (sendRadioFrame(frame)) {
             log('ACK SENT TO ' + lastController);
             status('Acknowledgement sent.');
+            lastClearanceId = '';
         }
     }
 
@@ -633,12 +838,15 @@
             return;
         }
 
-        const transmission =
-            '[ATC PILOT RADIO TO ' + lastController + '] ' +
-            getCallsign() + ': ' + message;
-
-        if (sendNetworkMessage(transmission)) {
+        if (
+            sendRadioFrame({
+                type: 'radio',
+                to: lastController,
+                text: message
+            })
+        ) {
             log('TO ' + lastController + ': ' + message);
+
             status('Radio message sent to ' + lastController);
 
             if (input) input.value = '';
@@ -651,6 +859,7 @@
 
     function getAircraft() {
         const users = multiplayer.users;
+
         if (!users) return [];
 
         const entries = Array.isArray(users)
@@ -669,12 +878,14 @@
             if (!callsign) return false;
 
             if (
-                callsign.toUpperCase() === getCallsign().toUpperCase()
+                callsign.toUpperCase() ===
+                getCallsign().toUpperCase()
             ) return false;
 
             if (seen.has(callsign.toUpperCase())) return false;
 
             seen.add(callsign.toUpperCase());
+
             return true;
         });
     }
@@ -701,6 +912,7 @@
         select.innerHTML = '';
 
         const placeholder = document.createElement('option');
+
         placeholder.value = '';
         placeholder.textContent = aircraft.length
             ? 'Select aircraft...'
@@ -714,14 +926,18 @@
             ).trim();
 
             const option = document.createElement('option');
+
             option.value = callsign;
             option.textContent = callsign;
+
             select.appendChild(option);
         });
 
-        if (aircraft.some(user =>
-            String(user.callsign || user.cs || '').trim() === previous
-        )) {
+        if (
+            aircraft.some(user =>
+                String(user.callsign || user.cs || '').trim() === previous
+            )
+        ) {
             select.value = previous;
         }
 
@@ -734,7 +950,8 @@
     }
 
     function transmit() {
-        const target = document.getElementById('gan-target')?.value.trim();
+        const target =
+            document.getElementById('gan-target')?.value.trim();
 
         const message = String(
             document.getElementById('gan-message')?.value || ''
@@ -750,33 +967,39 @@
             return;
         }
 
-        const transmission =
-            '[' + getFacility() + ' TO ' + target + '] ' + message;
+        if (
+            sendRadioFrame({
+                type: 'clearance',
+                to: target,
+                text: message
+            })
+        ) {
+            status('Clearance sent to ' + target);
 
-        if (sendNetworkMessage(transmission)) {
-            status('Transmitted to ' + target);
             log('TO ' + target + ': ' + message);
 
             document.getElementById('gan-message').value = '';
         }
-    }
-
-    // ------------------------------------------
+    }    // ------------------------------------------
     // ROLE SELECTION AND SWITCHING
     // ------------------------------------------
 
     function switchRole(role) {
+        disconnectRadio(true);
+
         settings.role = role;
         saveSettings();
 
         lastController = '';
         lastMessage = '';
+        lastClearanceId = '';
 
         showInterface();
     }
 
     function showInterface() {
         const old = document.getElementById(APP_ID);
+
         if (old) old.remove();
 
         if (aircraftRefreshTimer) {
@@ -791,12 +1014,25 @@
         } else {
             buildRoleSelection();
         }
+
+        if (
+            settings.role === 'ATC' ||
+            settings.role === 'PILOT'
+        ) {
+            manuallyDisconnected = false;
+            connectRadio();
+        }
     }
 
     function addRoleButton(panel) {
-        const button = makeButton('SWITCH ROLE', () => switchRole(''));
+        const button = makeButton(
+            'SWITCH ROLE',
+            () => switchRole('')
+        );
+
         button.style.width = '100%';
         button.style.marginTop = '12px';
+
         panel.appendChild(button);
     }
 
@@ -804,7 +1040,9 @@
         const panel = createPanel('GEOFs ATC NETWORK');
 
         const description = document.createElement('div');
+
         description.textContent = 'Choose your operating role.';
+
         panel.appendChild(description);
 
         const atc = makeButton(
@@ -824,9 +1062,13 @@
         panel.append(atc, pilot);
 
         const note = document.createElement('div');
-        note.textContent = 'Open controller access · Multiple facilities';
+
+        note.textContent =
+            'Open controller access · Multiple facilities';
+
         note.style.marginTop = '12px';
         note.style.color = '#a8c5d2';
+
         panel.appendChild(note);
 
         addWindowControls(panel);
@@ -842,6 +1084,7 @@
         panel.appendChild(makeLabel('Airport / facility'));
 
         const facility = document.createElement('select');
+
         facility.id = 'gan-facility';
 
         Object.assign(facility.style, {
@@ -853,8 +1096,10 @@
 
         FACILITIES.forEach(name => {
             const option = document.createElement('option');
+
             option.value = name;
             option.textContent = name;
+
             facility.appendChild(option);
         });
 
@@ -864,8 +1109,15 @@
             settings.facility = facility.value;
             saveSettings();
 
-            document.getElementById('gan-custom-facility').style.display =
+            document.getElementById(
+                'gan-custom-facility'
+            ).style.display =
                 facility.value === 'CUSTOM' ? 'block' : 'none';
+
+            if (settings.role === 'ATC') {
+                disconnectRadio(false);
+                connectRadio();
+            }
         });
 
         panel.appendChild(facility);
@@ -877,17 +1129,22 @@
 
         custom.value = settings.customFacility;
         custom.style.marginTop = '5px';
+
         custom.style.display =
             settings.facility === 'CUSTOM' ? 'block' : 'none';
 
         custom.addEventListener('change', () => {
             settings.customFacility = custom.value;
             saveSettings();
+
+            if (settings.role === 'ATC') {
+                disconnectRadio(false);
+                connectRadio();
+            }
         });
 
         panel.appendChild(custom);
 
-        // NEW: LIVE AIRCRAFT SEARCH
         panel.appendChild(makeLabel('Search aircraft'));
 
         const search = makeInput(
@@ -896,11 +1153,13 @@
         );
 
         search.addEventListener('input', refreshAircraft);
+
         panel.appendChild(search);
 
         panel.appendChild(makeLabel('Aircraft'));
 
         const target = document.createElement('select');
+
         target.id = 'gan-target';
 
         Object.assign(target.style, {
@@ -913,14 +1172,20 @@
         panel.appendChild(target);
 
         const count = document.createElement('div');
+
         count.id = 'gan-traffic-count';
         count.textContent = 'Matching aircraft: 0';
         count.style.marginTop = '5px';
+
         panel.appendChild(count);
 
         panel.appendChild(makeLabel('ATC instruction'));
+
         panel.appendChild(
-            makeTextarea('gan-message', 'Enter ATC instruction...')
+            makeTextarea(
+                'gan-message',
+                'Enter ATC instruction...'
+            )
         );
 
         const quick = document.createElement('div');
@@ -942,14 +1207,19 @@
         ].forEach(([label, message]) => {
             quick.appendChild(
                 makeButton(label, () => {
-                    document.getElementById('gan-message').value = message;
+                    document.getElementById('gan-message').value =
+                        message;
                 })
             );
         });
 
         panel.appendChild(quick);
 
-        const send = makeButton('TRANSMIT CLEARANCE', transmit);
+        const send = makeButton(
+            'TRANSMIT CLEARANCE',
+            transmit
+        );
+
         send.style.width = '100%';
         send.style.marginTop = '8px';
         send.style.background = '#087f72';
@@ -957,17 +1227,25 @@
         panel.appendChild(send);
         panel.appendChild(makeStatus());
 
-        makeLog('gan-radio-log', 'PILOT RADIO — INCOMING')
-            .forEach(element => panel.appendChild(element));
+        makeLog(
+            'gan-radio-log',
+            'PILOT RADIO — INCOMING'
+        ).forEach(element => panel.appendChild(element));
 
-        makeLog('gan-log', 'ATC TRANSMISSION LOG')
-            .forEach(element => panel.appendChild(element));
+        makeLog(
+            'gan-log',
+            'ATC TRANSMISSION LOG'
+        ).forEach(element => panel.appendChild(element));
 
         addRoleButton(panel);
         addWindowControls(panel);
 
         refreshAircraft();
-        aircraftRefreshTimer = setInterval(refreshAircraft, 2000);
+
+        aircraftRefreshTimer = setInterval(
+            refreshAircraft,
+            2000
+        );
     }
 
     // ------------------------------------------
@@ -975,17 +1253,91 @@
     // ------------------------------------------
 
     function buildPilot() {
-        const panel = createPanel('GEOFs ATC NETWORK — PILOT');
+        const panel = createPanel(
+            'GEOFs ATC NETWORK — PILOT'
+        );
 
         const identity = document.createElement('div');
+
         identity.textContent = 'CALLSIGN: ' + getCallsign();
         identity.style.color = '#a8c5d2';
+
         panel.appendChild(identity);
 
+        panel.appendChild(makeLabel('Airport / facility'));
+
+        const pilotFacility = document.createElement('select');
+
+        pilotFacility.id = 'gan-pilot-facility';
+
+        Object.assign(pilotFacility.style, {
+            width: '100%',
+            padding: '8px',
+            background: '#ffffff',
+            color: '#101820'
+        });
+
+        FACILITIES.forEach(name => {
+            const option = document.createElement('option');
+
+            option.value = name;
+            option.textContent = name;
+
+            pilotFacility.appendChild(option);
+        });
+
+        pilotFacility.value = settings.facility;
+
+        pilotFacility.addEventListener('change', () => {
+            settings.facility = pilotFacility.value;
+            saveSettings();
+
+            const custom = document.getElementById(
+                'gan-pilot-custom-facility'
+            );
+
+            if (custom) {
+                custom.style.display =
+                    settings.facility === 'CUSTOM'
+                        ? 'block'
+                        : 'none';
+            }
+
+            disconnectRadio(false);
+            connectRadio();
+        });
+
+        panel.appendChild(pilotFacility);
+
+        const pilotCustom = makeInput(
+            'gan-pilot-custom-facility',
+            'Enter custom facility name'
+        );
+
+        pilotCustom.value = settings.customFacility;
+        pilotCustom.style.marginTop = '5px';
+
+        pilotCustom.style.display =
+            settings.facility === 'CUSTOM' ? 'block' : 'none';
+
+        pilotCustom.addEventListener('change', () => {
+            settings.customFacility = pilotCustom.value;
+            saveSettings();
+
+            disconnectRadio(false);
+            connectRadio();
+        });
+
+        panel.appendChild(pilotCustom);
+
         panel.appendChild(makeStatus());
-        panel.appendChild(makeLabel('Last ATC instruction'));
+
+        panel.appendChild(
+            makeLabel('Last ATC instruction')
+        );
 
         const display = document.createElement('div');
+
         display.id = 'gan-last-message';
         display.textContent = 'No clearance received.';
 
@@ -1010,6 +1362,7 @@
         ack.style.width = '100%';
         ack.style.marginTop = '8px';
         ack.style.background = '#087f72';
+
         panel.appendChild(ack);
 
         panel.appendChild(makeLabel('PILOT RADIO'));
@@ -1029,13 +1382,18 @@
             ['SAY AGAIN', 'Say again, please.']
         ].forEach(([label, message]) => {
             quick.appendChild(
-                makeButton(label, () => sendPilotRadio(message))
+                makeButton(
+                    label,
+                    () => sendPilotRadio(message)
+                )
             );
         });
 
         panel.appendChild(quick);
 
-        panel.appendChild(makeLabel('Custom radio message'));
+        panel.appendChild(
+            makeLabel('Custom radio message')
+        );
 
         panel.appendChild(
             makeTextarea(
@@ -1052,10 +1410,13 @@
         radioSend.style.width = '100%';
         radioSend.style.marginTop = '8px';
         radioSend.style.background = '#087f72';
+
         panel.appendChild(radioSend);
 
-        makeLog('gan-log', 'RADIO HISTORY')
-            .forEach(element => panel.appendChild(element));
+        makeLog(
+            'gan-log',
+            'RADIO HISTORY'
+        ).forEach(element => panel.appendChild(element));
 
         addRoleButton(panel);
         addWindowControls(panel);
